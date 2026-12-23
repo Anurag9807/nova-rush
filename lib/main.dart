@@ -1,4 +1,6 @@
+import 'dart:typed_data';
 import 'dart:math';
+import 'package:audioplayers/audioplayers.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
@@ -6,7 +8,39 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 void main() => runApp(
     const MaterialApp(
-    title: 'Metro Dash', debugShowCheckedModeBanner: false, home: Game()));
+    title: 'Chicago Dash', debugShowCheckedModeBanner: false, home: Game()));
+
+// Builds a short WAV beep that slides from one pitch to another.
+Uint8List tone(double from, double to, double secs) {
+  const rate = 22050;
+  final n = (rate * secs).toInt();
+  final b = ByteData(44 + n * 2);
+  void tag(int at, String t) {
+    for (var i = 0; i < 4; i++) {
+      b.setUint8(at + i, t.codeUnitAt(i));
+    }
+  }
+
+  tag(0, 'RIFF');
+  b.setUint32(4, 36 + n * 2, Endian.little);
+  tag(8, 'WAVE');
+  tag(12, 'fmt ');
+  b.setUint32(16, 16, Endian.little);
+  b.setUint16(20, 1, Endian.little);
+  b.setUint16(22, 1, Endian.little);
+  b.setUint32(24, rate, Endian.little);
+  b.setUint32(28, rate * 2, Endian.little);
+  b.setUint16(32, 2, Endian.little);
+  b.setUint16(34, 16, Endian.little);
+  tag(36, 'data');
+  b.setUint32(40, n * 2, Endian.little);
+  var phase = 0.0;
+  for (var i = 0; i < n; i++) {
+    phase += 2 * pi * (from + (to - from) * i / n) / rate;
+    b.setInt16(44 + i * 2, (sin(phase) * 9000 * (1 - i / n)).toInt(), Endian.little);
+  }
+  return b.buffer.asUint8List();
+}
 
 // kind: 0 barrier (jump), 1 bar (slide), 2 train (change lane), 3 coin
 class Item {
@@ -32,6 +66,27 @@ class _GameState extends State<Game> with SingleTickerProviderStateMixin {
   bool paused = false, showScores = false;
   List<String> history = [];
   double x = 1, run = 0, gap = 0, jump = 0, slide = 0;
+  double magnet = 0, safe = 0;
+  bool shield = false, mute = false;
+  double count = 0;
+  String name = '';
+  final nameBox = TextEditingController();
+  final gameFocus = FocusNode();
+  final sounds = {
+    'coin': tone(988, 1568, .12),
+    'jump': tone(300, 620, .16),
+    'power': tone(440, 1320, .35),
+    'crash': tone(220, 50, .5),
+  };
+  final players = <String, AudioPlayer>{};
+
+  void sfx(String name) {
+    if (mute) return;
+    final player = players.putIfAbsent(name, AudioPlayer.new);
+    player
+        .play(BytesSource(sounds[name]!, mimeType: 'audio/wav'))
+        .catchError((Object e) => debugPrint('Sound error: $e'));
+  }
   Offset drag = Offset.zero;
 
   int get score => run.toInt() + coins * 10;
@@ -45,6 +100,9 @@ class _GameState extends State<Game> with SingleTickerProviderStateMixin {
       setState(() {
         best = p.getInt('runBest') ?? 0;
         pace = p.getInt('pace') ?? 1;
+        mute = p.getBool('mute') ?? false;
+        name = p.getString('name') ?? '';
+        nameBox.text = name;
         history = p.getStringList('history') ?? [];
       });
     });
@@ -53,6 +111,11 @@ class _GameState extends State<Game> with SingleTickerProviderStateMixin {
   @override
   void dispose() {
     ticker.dispose();
+    nameBox.dispose();
+    gameFocus.dispose();
+    for (final p in players.values) {
+      p.dispose();
+    }
     super.dispose();
   }
 
@@ -62,6 +125,10 @@ class _GameState extends State<Game> with SingleTickerProviderStateMixin {
         x = 1;
         run = gap = jump = slide = 0;
         coins = 0;
+        count = 3;
+        gameFocus.requestFocus();
+        magnet = safe = 0;
+        shield = false;
         playing = true;
         over = false;
         paused = showScores = false;
@@ -73,6 +140,7 @@ class _GameState extends State<Game> with SingleTickerProviderStateMixin {
     if (a == 'right') lane = min(2, lane + 1);
     if (a == 'up' && jump <= 0) {
       jump = 0.7;
+      sfx('jump');
       slide = 0;
     }
     if (a == 'down') {
@@ -85,12 +153,18 @@ class _GameState extends State<Game> with SingleTickerProviderStateMixin {
     final dt = min((now - last).inMicroseconds / 1e6, 0.05);
     last = now;
     if (!playing || paused) return;
+    if (count > 0) {
+      setState(() => count -= dt);
+      return;
+    }
     setState(() {
       final speed = min(18 + run / 60, 36.0) * const [0.7, 1.0, 1.35][pace];
       run += speed * dt;
       gap -= speed * dt;
       jump -= dt;
       slide -= dt;
+      magnet -= dt;
+      safe -= dt;
       x += (lane - x) * min(1.0, dt * 14);
       if (gap <= 0) {
         gap = 16;
@@ -100,36 +174,57 @@ class _GameState extends State<Game> with SingleTickerProviderStateMixin {
         for (var i = 0; i < 4; i++) {
           items.add(Item(c, 60 + i * 2.5, 3));
         }
+        if (rnd.nextDouble() < 0.18) {
+          items.add(Item(c, 71, 4 + rnd.nextInt(2)));
+        }
       }
       for (final o in items) {
         o.d -= speed * dt;
         final len = o.kind == 2 ? 8.0 : 0.0;
-        if (o.done || o.d > 0.4 || o.d + len < -0.4 || o.lane != x.round()) {
+        if (o.done || o.d > 0.4 || o.d + len < -0.4 ||
+            (o.lane != x.round() && !(o.kind == 3 && magnet > 0))) {
           continue;
         }
         if (o.kind == 3) {
           o.done = true;
           coins++;
+          sfx('coin');
+        } else if (o.kind == 4) {
+          o.done = true;
+          shield = true;
+          sfx('power');
+        } else if (o.kind == 5) {
+          o.done = true;
+          magnet = 8;
+          sfx('power');
         } else if (o.kind == 2 ||
             (o.kind == 0 && jump <= 0) ||
             (o.kind == 1 && slide <= 0)) {
-          crash();
+          if (shield) {
+            shield = false;
+            safe = 1.2;
+            sfx('power');
+            HapticFeedback.mediumImpact();
+          } else if (safe <= 0) {
+            crash();
+          }
         }
       }
-      items.removeWhere((o) => o.d < -10 || (o.done && o.kind == 3));
+      items.removeWhere((o) => o.d < -10 || (o.done && o.kind >= 3));
     });
   }
 
   void crash() {
     if (over) return;
     over = true;
+    sfx('crash');
     playing = false;
     HapticFeedback.heavyImpact();
     best = max(best, score);
     final t = DateTime.now();
     String two(int n) => n.toString().padLeft(2, '0');
     history = [
-      '$score points, $coins coins, ${const ['Slow', 'Normal', 'Fast'][pace]}, '
+      '${name.isEmpty ? 'Player' : name}: $score points, $coins coins, ${const ['Slow', 'Normal', 'Fast'][pace]}, '
           '${two(t.day)}/${two(t.month)} ${two(t.hour)}:${two(t.minute)}',
       ...history
     ].take(10).toList();
@@ -140,6 +235,7 @@ class _GameState extends State<Game> with SingleTickerProviderStateMixin {
   }
 
   KeyEventResult onKey(FocusNode n, KeyEvent e) {
+    if (!playing) return KeyEventResult.ignored;
     final a = {
       LogicalKeyboardKey.arrowLeft: 'left',
       LogicalKeyboardKey.arrowRight: 'right',
@@ -171,10 +267,12 @@ class _GameState extends State<Game> with SingleTickerProviderStateMixin {
                         ? 'Paused'
                         : over
                             ? 'Crashed!'
-                            : 'Metro Dash',
+                            : 'Chicago Dash',
                 36,
                 const Color(0xFFFFD166)),
-            const SizedBox(height: 8),
+            const Divider(color: Color(0xFF7EC8F0), thickness: 5, height: 14),
+            text('\u2736  \u2736  \u2736  \u2736', 22, const Color(0xFFE4002B)),
+            const Divider(color: Color(0xFF7EC8F0), thickness: 5, height: 14),
             if (showScores) ...[
               if (history.isEmpty) text('Play a run to see it here', 14),
               for (final h in history)
@@ -184,7 +282,24 @@ class _GameState extends State<Game> with SingleTickerProviderStateMixin {
                   onPressed: () => setState(() => showScores = false),
                   child: const Text('Back')),
             ] else ...[
-              if (over) text('Score $score', 24),
+              if (over)
+                text('${name.isEmpty ? 'Player' : name}, you scored $score', 20),
+              if (!paused)
+                TextField(
+                  controller: nameBox,
+                  maxLength: 12,
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(color: Colors.white, fontSize: 18),
+                  decoration: const InputDecoration(
+                      hintText: 'Enter your name',
+                      hintStyle: TextStyle(color: Colors.white54),
+                      counterText: ''),
+                  onChanged: (v) {
+                    setState(() => name = v.trim());
+                    SharedPreferences.getInstance()
+                        .then((p) => p.setString('name', name));
+                  },
+                ),
               text('Best $best', 18),
               const SizedBox(height: 16),
               text('Speed', 14),
@@ -210,7 +325,10 @@ class _GameState extends State<Game> with SingleTickerProviderStateMixin {
               const SizedBox(height: 16),
               FilledButton(
                   onPressed: paused
-                      ? () => setState(() => paused = false)
+                      ? () => setState(() {
+                          paused = false;
+                          count = 3;
+                        })
                       : start,
                   child: Text(paused
                       ? 'Resume'
@@ -228,7 +346,9 @@ class _GameState extends State<Game> with SingleTickerProviderStateMixin {
 
   @override
   Widget build(BuildContext context) => Scaffold(
+        resizeToAvoidBottomInset: false,
         body: Focus(
+          focusNode: gameFocus,
           autofocus: true,
           onKeyEvent: onKey,
           child: GestureDetector(
@@ -253,10 +373,23 @@ class _GameState extends State<Game> with SingleTickerProviderStateMixin {
                   child: Padding(
                     padding: const EdgeInsets.all(12),
                     child: Row(children: [
-                      Chip(label: Text('Score $score')),
-                      const SizedBox(width: 8),
-                      Chip(label: Text('Coins $coins')),
-                      const Spacer(),
+                      Expanded(
+                        child: Wrap(spacing: 6, runSpacing: 4, children: [
+                          if (name.isNotEmpty) Chip(label: Text(name)),
+                          Chip(label: Text('Score $score')),
+                          Chip(label: Text('Coins $coins')),
+                          if (shield) const Chip(label: Text('Shield')),
+                          if (magnet > 0)
+                            Chip(label: Text('Magnet ${magnet.ceil()}s')),
+                        ]),
+                      ),
+                      IconButton.filled(
+                          icon: Icon(mute ? Icons.volume_off : Icons.volume_up),
+                          onPressed: () {
+                            setState(() => mute = !mute);
+                            SharedPreferences.getInstance()
+                                .then((p) => p.setBool('mute', mute));
+                          }),
                       if (playing && !paused)
                         IconButton.filled(
                             icon: const Icon(Icons.pause),
@@ -265,7 +398,12 @@ class _GameState extends State<Game> with SingleTickerProviderStateMixin {
                   ),
                 ),
               ),
-              if (!playing || paused) Center(child: menu()),
+              if (!playing || paused) Padding(
+                    padding: EdgeInsets.only(
+                        bottom: MediaQuery.viewInsetsOf(context).bottom),
+                    child: Center(child: menu())),
+              if (playing && !paused && count > 0)
+                Center(child: text('${count.ceil()}', 90)),
             ]),
           ),
         ),
@@ -305,23 +443,77 @@ class Track extends CustomPainter {
           color);
     }
 
+    final zone = (g.run ~/ 500) % 3; // sunset, night, snow
     final sky = Rect.fromLTRB(0, 0, s.width, top + 40);
     c.drawRect(
         sky,
         Paint()
-          ..shader = const LinearGradient(
+          ..shader = LinearGradient(
               begin: Alignment.topCenter,
               end: Alignment.bottomCenter,
-              colors: [Color(0xFF2B2D72), Color(0xFFFF9E6D)]).createShader(sky));
+              colors: [
+                [const Color(0xFF2B2D72), const Color(0xFF050B24), const Color(0xFF7FA8D9)][zone],
+                [const Color(0xFFFF9E6D), const Color(0xFF28356B), const Color(0xFFE8F1FA)][zone],
+              ]).createShader(sky));
     c.drawCircle(Offset(s.width * .75, top - 60), 34,
-        p..color = const Color(0xFFFFE29A));
-    for (var i = 0; i < 12; i++) {
-      final h = 40.0 + (i * 37) % 80;
-      c.drawRect(Rect.fromLTWH(i * s.width / 12, top + 40 - h, s.width / 13, h),
-          p..color = const Color(0xFF3D3570));
+        p..color = zone == 1 ? Colors.white : const Color(0xFFFFE29A));
+    final floor = top + 40;
+    final lit = Paint()
+      ..color = zone == 1 ? const Color(0xFFFFE08A) : Colors.white38;
+    void tower(double cx, double wide, double tall, Color color) {
+      c.drawRect(Rect.fromLTWH(cx - wide / 2, floor - tall, wide, tall),
+          p..color = color);
+      for (var y = floor - tall + 6; y < floor - 6; y += 9) {
+        for (var x = cx - wide / 2 + 4; x < cx + wide / 2 - 4; x += 8) {
+          if ((x + y).toInt() % 3 != 0) {
+            c.drawRect(Rect.fromLTWH(x, y, 3, 4), lit);
+          }
+        }
+      }
+    }
+
+    final line = Paint()
+      ..color = const Color(0xFF9AA4C0)
+      ..strokeWidth = 2;
+    for (var i = 0; i < 11; i++) {
+      tower(i * s.width / 10, s.width / 11, top * (.18 + (i * 37 % 23) / 100),
+          const Color(0xFF45406F));
+    }
+    // Willis Tower: stepped black blocks with two antennas
+    final wx = s.width * .3, u = s.width * .045;
+    tower(wx, u * 3, top * .5, const Color(0xFF151827));
+    tower(wx - u * .5, u * 2, top * .65, const Color(0xFF151827));
+    tower(wx - u * .5, u, top * .78, const Color(0xFF151827));
+    for (final dx in [-.8, -.2]) {
+      c.drawLine(Offset(wx + dx * u, floor - top * .78),
+          Offset(wx + dx * u, floor - top * .92), line);
+    }
+    // Hancock: tapered with X braces
+    final hx = s.width * .7, hw = s.width * .08, ht = top * .68;
+    poly([Offset(hx - hw, floor), Offset(hx - hw * .55, floor - ht),
+      Offset(hx + hw * .55, floor - ht), Offset(hx + hw, floor)],
+        const Color(0xFF232A40));
+    for (var i = 0; i < 4; i++) {
+      final y1 = floor - ht * i / 4, y2 = floor - ht * (i + 1) / 4;
+      final w1 = hw * (1 - .45 * i / 4), w2 = hw * (1 - .45 * (i + 1) / 4);
+      c.drawLine(Offset(hx - w1, y1), Offset(hx + w2, y2), line);
+      c.drawLine(Offset(hx + w1, y1), Offset(hx - w2, y2), line);
+    }
+    // Marina City: two round "corn cob" towers
+    for (final m in [.09, .18]) {
+      for (var y = floor; y > floor - top * .4; y -= 7) {
+        c.drawOval(
+            Rect.fromCenter(
+                center: Offset(s.width * m, y), width: s.width * .075, height: 9),
+            p..color = y % 14 < 7 ? const Color(0xFFD9D2C3) : const Color(0xFF8E8794));
+      }
     }
     c.drawRect(Rect.fromLTRB(0, top + 40, s.width, s.height),
-        p..color = const Color(0xFF3F7D5C));
+        p..color = const [Color(0xFF3F7D5C), Color(0xFF17352F), Color(0xFFDDE8EE)][zone]);
+    // Lake Michigan on the right
+    poly([Offset(s.width * .62, floor), Offset(s.width, floor),
+      Offset(s.width, s.height)],
+        zone == 1 ? const Color(0xFF10294F) : const Color(0xFF2E86C1));
     poly([at(-.7, 90), at(2.7, 90), at(2.7, -3), at(-.7, -3)],
         const Color(0xFF55505E));
     for (var d = 60 - g.run % 3; d > -3; d -= 3) {
@@ -333,6 +525,14 @@ class Track extends CustomPainter {
       for (final o in [-.25, .25]) {
         poly([at(l + o - .025, 80), at(l + o + .025, 80),
           at(l + o + .025, -3), at(l + o - .025, -3)], const Color(0xFFD5D8E0));
+      }
+    }
+
+    // steel pillars of the elevated "L"
+    for (var d = 48 - g.run % 8; d > -2; d -= 8) {
+      for (final l in [-.9, 2.9]) {
+        cube(l, d, .6, .07, 0, .55, const Color(0xFF4B3A35));
+        cube(l, d, 8, .09, .55, .6, const Color(0xFF6B4A40));
       }
     }
 
@@ -377,7 +577,9 @@ class Track extends CustomPainter {
       if (o.kind == 2) {
         final front = max(o.d, -3.0), len = o.d + 8 - front;
         if (len <= 0) continue;
-        cube(lane, front, len, .4, 0, .36, const Color(0xFF2F80ED));
+        cube(lane, front, len, .4, 0, .36, const Color(0xFFBFC7D1));
+        cube(lane, front, 0, .4, .12, .15, const Color(0xFFE4002B));
+        cube(lane, front, 0, .4, .31, .36, const Color(0xFF00A1DE));
         for (final x in [-.18, .18]) {
           cube(lane + x, front, 0, .13, .18, .3, const Color(0xFFCFE8FF));
           cube(lane + x, front, 0, .06, .05, .09, const Color(0xFFFFE066));
@@ -390,6 +592,13 @@ class Track extends CustomPainter {
         final at0 = at(lane, o.d, .09);
         c.drawOval(Rect.fromCenter(center: at0, width: r * 2 * flip, height: r * 2),
             p..color = const Color(0xFFFFD700));
+      } else if (o.kind == 4) {
+        c.drawCircle(at(lane, o.d, .11), w * .07 * sc(o.d),
+            p..color = const Color(0xFF4DE1FF));
+      } else if (o.kind == 5) {
+        final r = w * .06 * sc(o.d);
+        c.drawArc(Rect.fromCircle(center: at(lane, o.d, .11), radius: r), 0, pi,
+            false, Paint()..style = PaintingStyle.stroke..strokeWidth = r * .7..color = const Color(0xFFFF3B6B));
       } else if (o.kind == 0) {
         cube(lane, o.d, .5, .38, 0, .1, const Color(0xFFE53935));
         cube(lane, o.d, 0, .38, .045, .07, Colors.white);
@@ -400,6 +609,15 @@ class Track extends CustomPainter {
       }
     }
     if (!drawn) player();
+    if (g.shield || g.safe > 0) {
+      c.drawCircle(at(g.x, 0, .18), w * .18, p..color = const Color(0x554DE1FF));
+    }
+    if (zone == 2) {
+      for (var i = 0; i < 50; i++) {
+        c.drawCircle(Offset((i * 83.0) % s.width, (i * 131.0 + g.run * 9) % s.height),
+            2, p..color = Colors.white);
+      }
+    }
   }
 
   @override
